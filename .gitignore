@@ -9,3 +9,5 @@ next-env.d.ts
 
 # prebuild 가 node_modules 에서 복사하는 워커 (자동 생성물)
 /public/pdf.worker.min.mjs
+.vercel
+.env*

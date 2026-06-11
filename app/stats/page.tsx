@@ -39,26 +39,26 @@ type Session = {
 async function getData(doc: string | null) {
   await ensureSchema();
   const sql = getSql();
-  // 동적 WHERE 절을 위해 파라미터화 쿼리 사용 (.query 는 런타임에 존재)
-  const q = (text: string, p: any[] = []) =>
-    (sql as any).query(text, p) as Promise<any[]>;
+  // neon 태그드 템플릿은 .query 가 없으므로 doc 필터 유무로 분기한다.
 
-  const where = doc ? "WHERE doc = $1" : "";
-  const params = doc ? [doc] : [];
-
-  const kpi = (
-    await q(
-      `SELECT
-        COUNT(*)::int                                AS sessions,
-        COUNT(DISTINCT visitor_id)::int              AS visitors,
-        COUNT(*) FILTER (WHERE visit_number > 1)::int AS returning_sessions,
-        COALESCE(ROUND(AVG(active_ms)), 0)::bigint    AS avg_active_ms,
-        COALESCE(ROUND(AVG(max_scroll_pct)), 0)::int  AS avg_scroll,
-        COALESCE(MAX(num_pages), 0)::int              AS num_pages
-      FROM sessions ${where}`,
-      params,
-    )
-  )[0];
+  const kpiRows = doc
+    ? await sql`
+        SELECT COUNT(*)::int AS sessions,
+               COUNT(DISTINCT visitor_id)::int AS visitors,
+               COUNT(*) FILTER (WHERE visit_number > 1)::int AS returning_sessions,
+               COALESCE(ROUND(AVG(active_ms)),0)::bigint AS avg_active_ms,
+               COALESCE(ROUND(AVG(max_scroll_pct)),0)::int AS avg_scroll,
+               COALESCE(MAX(num_pages),0)::int AS num_pages
+        FROM sessions WHERE doc = ${doc}`
+    : await sql`
+        SELECT COUNT(*)::int AS sessions,
+               COUNT(DISTINCT visitor_id)::int AS visitors,
+               COUNT(*) FILTER (WHERE visit_number > 1)::int AS returning_sessions,
+               COALESCE(ROUND(AVG(active_ms)),0)::bigint AS avg_active_ms,
+               COALESCE(ROUND(AVG(max_scroll_pct)),0)::int AS avg_scroll,
+               COALESCE(MAX(num_pages),0)::int AS num_pages
+        FROM sessions`;
+  const kpi = kpiRows[0];
 
   // 문서별 요약 (항상 전체)
   const byDoc = await sql`
@@ -73,35 +73,40 @@ async function getData(doc: string | null) {
     ORDER BY sessions DESC
   `;
 
-  const recent = await q(
-    `SELECT id, visitor_id, visit_number, started_at, active_ms,
-            max_scroll_pct, max_page, num_pages, referrer, country, user_agent, doc
-     FROM sessions ${where}
-     ORDER BY started_at DESC
-     LIMIT 100`,
-    params,
-  );
+  const recent = doc
+    ? await sql`
+        SELECT id, visitor_id, visit_number, started_at, active_ms,
+               max_scroll_pct, max_page, num_pages, referrer, country, user_agent, doc
+        FROM sessions WHERE doc = ${doc}
+        ORDER BY started_at DESC LIMIT 100`
+    : await sql`
+        SELECT id, visitor_id, visit_number, started_at, active_ms,
+               max_scroll_pct, max_page, num_pages, referrer, country, user_agent, doc
+        FROM sessions
+        ORDER BY started_at DESC LIMIT 100`;
 
   // 페이지 funnel: 각 페이지에 도달한 세션 수
-  const funnel = await q(
-    `SELECT gs AS page,
-            COUNT(*) FILTER (WHERE max_page >= gs)::int AS reached
-     FROM sessions,
-          generate_series(1, GREATEST((SELECT COALESCE(MAX(num_pages),1) FROM sessions ${where}), 1)) AS gs
-     ${where}
-     GROUP BY gs
-     ORDER BY gs`,
-    params,
-  );
+  const funnel = doc
+    ? await sql`
+        SELECT gs AS page, COUNT(*) FILTER (WHERE max_page >= gs)::int AS reached
+        FROM sessions,
+             generate_series(1, GREATEST((SELECT COALESCE(MAX(num_pages),1) FROM sessions WHERE doc = ${doc}),1)) AS gs
+        WHERE doc = ${doc}
+        GROUP BY gs ORDER BY gs`
+    : await sql`
+        SELECT gs AS page, COUNT(*) FILTER (WHERE max_page >= gs)::int AS reached
+        FROM sessions,
+             generate_series(1, GREATEST((SELECT COALESCE(MAX(num_pages),1) FROM sessions),1)) AS gs
+        GROUP BY gs ORDER BY gs`;
 
   // 페이지별 누적 머문 시간
-  const pageTime = await q(
-    `SELECT page, SUM(dwell_ms)::bigint AS total_ms, COUNT(DISTINCT session_id)::int AS viewers
-     FROM page_dwell ${where}
-     GROUP BY page
-     ORDER BY page`,
-    params,
-  );
+  const pageTime = doc
+    ? await sql`
+        SELECT page, SUM(dwell_ms)::bigint AS total_ms, COUNT(DISTINCT session_id)::int AS viewers
+        FROM page_dwell WHERE doc = ${doc} GROUP BY page ORDER BY page`
+    : await sql`
+        SELECT page, SUM(dwell_ms)::bigint AS total_ms, COUNT(DISTINCT session_id)::int AS viewers
+        FROM page_dwell GROUP BY page ORDER BY page`;
 
   return {
     kpi: kpi as any,
