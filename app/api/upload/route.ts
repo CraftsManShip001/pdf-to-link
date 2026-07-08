@@ -1,4 +1,5 @@
 import { put, del } from "@vercel/blob";
+import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 import { NextResponse } from "next/server";
 import { listPdfs } from "@/app/lib/pdfs";
 
@@ -46,9 +47,17 @@ export async function GET(req: Request) {
   return NextResponse.json({ ok: true, pdfs: await listPdfs() });
 }
 
+// 브라우저에서 Blob 으로 직접 업로드(client upload). 서버리스 4.5MB 본문 제한을 우회한다.
+// 클라이언트가 upload(pathname, file, {handleUploadUrl:'/api/upload', clientPayload: token})
+// 를 호출하면 여기서 토큰 검증 후 업로드 토큰을 발급한다.
 export async function POST(req: Request) {
-  const denied = checkAuth(req);
-  if (denied) return denied;
+  const expected = authToken();
+  if (!expected) {
+    return NextResponse.json(
+      { ok: false, error: "UPLOAD_TOKEN(또는 STATS_PASSWORD)이 설정되지 않았습니다." },
+      { status: 503 },
+    );
+  }
   if (!blobConfigured()) {
     return NextResponse.json(
       { ok: false, error: "Vercel Blob이 연결되지 않았습니다 (BLOB_READ_WRITE_TOKEN)." },
@@ -56,46 +65,34 @@ export async function POST(req: Request) {
     );
   }
 
-  let form: FormData;
+  const body = (await req.json()) as HandleUploadBody;
   try {
-    form = await req.formData();
-  } catch {
-    return NextResponse.json({ ok: false, error: "잘못된 요청" }, { status: 400 });
-  }
-
-  const files = form.getAll("file").filter((f): f is File => f instanceof File);
-  if (!files.length) {
-    return NextResponse.json({ ok: false, error: "파일이 없습니다." }, { status: 400 });
-  }
-
-  // 파일이 1개일 때만 원하는 링크 이름을 적용 (여러 개면 각자 파일명 사용)
-  const desired = String(form.get("name") || "").trim();
-
-  const saved: string[] = [];
-  for (const file of files) {
-    if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") {
-      return NextResponse.json(
-        { ok: false, error: `PDF만 업로드할 수 있습니다: ${file.name}` },
-        { status: 400 },
-      );
-    }
-    if (file.size > MAX_BYTES) {
-      return NextResponse.json(
-        { ok: false, error: `파일이 너무 큽니다(>100MB): ${file.name}` },
-        { status: 400 },
-      );
-    }
-    const name = safeName(desired && files.length === 1 ? desired : file.name);
-    await put(`pdfs/${name}`, file, {
-      access: "public",
-      addRandomSuffix: false,
-      allowOverwrite: true,
-      contentType: "application/pdf",
+    const jsonResponse = await handleUpload({
+      body,
+      request: req,
+      onBeforeGenerateToken: async (pathname, clientPayload) => {
+        if (clientPayload !== expected) throw new Error("인증 실패");
+        if (!pathname.startsWith("pdfs/") || !/\.pdf$/i.test(pathname)) {
+          throw new Error("허용되지 않은 경로입니다.");
+        }
+        return {
+          allowedContentTypes: ["application/pdf"],
+          maximumSizeInBytes: MAX_BYTES,
+          addRandomSuffix: false,
+          allowOverwrite: true,
+        };
+      },
+      onUploadCompleted: async () => {
+        // 완료 웹훅(로컬에서는 호출 안 됨). 목록은 클라이언트가 GET 으로 갱신한다.
+      },
     });
-    saved.push(name);
+    return NextResponse.json(jsonResponse);
+  } catch (e: any) {
+    return NextResponse.json(
+      { ok: false, error: e?.message || "업로드 실패" },
+      { status: 400 },
+    );
   }
-
-  return NextResponse.json({ ok: true, saved, pdfs: await listPdfs() });
 }
 
 // 업로드(Blob)된 파일의 링크 이름 변경: 새 이름으로 복사 후 기존 삭제

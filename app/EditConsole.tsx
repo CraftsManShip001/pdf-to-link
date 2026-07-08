@@ -1,7 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { upload as blobUpload } from "@vercel/blob/client";
 import type { PdfItem } from "./lib/pdfs";
+
+// 서버(safeName)와 동일 규칙: 경로 제거·공백 정리·.pdf 보장
+function safeName(raw: string): string {
+  let n = raw.split(/[/\\]/).pop() || "file.pdf";
+  n = n.replace(/\s+/g, "_").replace(/[^\p{L}\p{N}._-]/gu, "");
+  if (!/\.pdf$/i.test(n)) n += ".pdf";
+  if (n === ".pdf") n = "file.pdf";
+  return n;
+}
 
 export default function EditConsole({
   initial,
@@ -37,16 +47,26 @@ export default function EditConsole({
       setBusy(true);
       setMsg(`업로드 중… (${list.length}개)`);
       try {
-        const fd = new FormData();
-        list.forEach((f) => fd.append("file", f));
-        if (customName.trim() && list.length === 1)
-          fd.append("name", customName.trim());
-        const res = await fetch("/api/upload", { method: "POST", headers, body: fd });
+        const saved: string[] = [];
+        for (const f of list) {
+          const base =
+            customName.trim() && list.length === 1 ? customName.trim() : f.name;
+          const name = safeName(base);
+          // 브라우저 → Blob 직접 업로드 (서버리스 4.5MB 제한 우회)
+          await blobUpload(`pdfs/${name}`, f, {
+            access: "public",
+            handleUploadUrl: "/api/upload",
+            contentType: "application/pdf",
+            clientPayload: token,
+          });
+          saved.push(name);
+        }
+        // 최신 목록 다시 불러오기
+        const res = await fetch("/api/upload", { headers });
         const data = await res.json();
-        if (!data.ok) throw new Error(data.error || "업로드 실패");
-        setPdfs(data.pdfs);
+        if (data.pdfs) setPdfs(data.pdfs);
         setCustomName("");
-        setMsg(`✓ ${data.saved.join(", ")} 업로드됨 — 바로 공유 가능`);
+        setMsg(`✓ ${saved.join(", ")} 업로드됨 — 바로 공유 가능`);
       } catch (e: any) {
         setMsg("⚠ " + (e?.message || "업로드 실패"));
       } finally {
